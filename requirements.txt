@@ -1,0 +1,4 @@
+numpy>=1.24
+cryptography>=40
+matplotlib>=3.7
+pytest>=7
