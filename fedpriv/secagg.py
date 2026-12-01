@@ -2,32 +2,33 @@
 
 Rounds (per group of n clients):
   0 AdvertiseKeys : each client sends two X25519 public keys (c_pk, s_pk).
-  1 ShareKeys     : each client Shamir-shares s_sk and a self-mask seed b_u,
-                    encrypts share pairs to every peer with AES-GCM (key from c-key DH).
+  1 ShareKeys     : each client Shamir-shares s_sk and a self-mask seed b_u and
+                    encrypts each peer's share pair with ChaCha20-Poly1305 (key from c-key DH).
   2 MaskedInput   : y_u = x_u + PRG(b_u) + sum_{v>u} PRG(s_uv) - sum_{v<u} PRG(s_uv)  (mod 2^bits)
   3 Unmasking     : survivors reveal b-shares of survivors and s_sk-shares of dropped clients.
-Server reconstructs and outputs sum_{u in survivors} x_u.
+The server reconstructs and outputs sum_{u in survivors} x_u.
 
-Simplifications vs. the paper (stated, not hidden): no signatures/PKI (the
-active-adversary variant), no round-4 consistency check, server is honest-but-curious.
+Cipher suite = exactly what the C client in mcu/firmware uses (Monocypher):
+  X25519 | KDF = BLAKE2b-256(shared || label) | PRG = ChaCha20 (IETF, zero nonce)
+  | AEAD = ChaCha20-Poly1305 (IETF, 12-byte nonce).
+So op counts here map 1:1 to the per-op cycle counts measured in emulation.
 
-Everything a client does is counted (bytes up/down, X25519 ops, AES blocks,
-GCM ops, Shamir splits) so the same numbers can be turned into MCU cost once
-per-op cycle/energy figures are measured on the EFR32xG24.
+Simplifications vs. the paper (stated, not hidden): no signatures/PKI and no
+round-4 consistency check (those are for the active-adversary variant). The
+c-key DH is recomputed in round 3 instead of cached (saves (n-1)*32 B of client RAM).
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import time
 from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.hashes import SHA256
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
 from . import shamir
 
@@ -35,6 +36,7 @@ PK = 32       # X25519 public key bytes
 SEED = 32     # PRG seed / key bytes
 ID = 2        # client id bytes on the wire
 NONCE, TAG = 12, 16
+SHARE_PT = 2 * ID + 2 * SEED   # plaintext of one encrypted share pair
 
 
 @dataclass
@@ -45,16 +47,16 @@ class ClientCost:
     seconds: float = 0.0  # PC wall time for this client's crypto
 
 
-def _kdf(shared: bytes, info: bytes) -> bytes:
-    return HKDF(SHA256(), 32, None, info).derive(shared)
+def kdf(shared: bytes, label: bytes) -> bytes:
+    return hashlib.blake2b(shared + label, digest_size=32).digest()
 
 
-def _prg(seed: bytes, m: int, bits: int, cost: ClientCost | None) -> np.ndarray:
+def prg(seed: bytes, m: int, bits: int, cost: ClientCost | None = None) -> np.ndarray:
     nbytes = m * bits // 8
-    enc = Cipher(algorithms.AES(seed), modes.CTR(b"\x00" * 16)).encryptor()
+    enc = Cipher(algorithms.ChaCha20(seed, b"\x00" * 16), None).encryptor()
     stream = enc.update(b"\x00" * nbytes)
     if cost is not None:
-        cost.ops["aes_ctr_blocks"] += -(-nbytes // 16)
+        cost.ops["prg_bytes"] += nbytes
     dt = np.uint16 if bits == 16 else np.uint32
     return np.frombuffer(stream, dt).astype(np.uint64)
 
@@ -86,8 +88,8 @@ def run(inputs: list[np.ndarray], bits: int, threshold: int | None = None,
         costs[u - 1].ops["x25519_keygen"] += 2
         costs[u - 1].seconds += time.perf_counter() - t0
         costs[u - 1].bytes_up += 2 * PK
-    for u in ids:  # server broadcasts everyone's keys
-        costs[u - 1].bytes_down += n * (ID + 2 * PK)
+    for u in ids:  # server broadcasts everyone else's keys
+        costs[u - 1].bytes_down += (n - 1) * (ID + 2 * PK)
 
     # ---- Round 1: ShareKeys
     b_seed, inbox = {}, {u: {} for u in ids}  # inbox[v][u] = ciphertext from u to v
@@ -95,38 +97,39 @@ def run(inputs: list[np.ndarray], bits: int, threshold: int | None = None,
         cu = costs[u - 1]
         t0 = time.perf_counter()
         b_seed[u] = os.urandom(SEED)
-        s_raw = s_sk[u].private_bytes_raw()
-        sh_s, sh_b = shamir.split(s_raw, n, t), shamir.split(b_seed[u], n, t)
+        sh_s, sh_b = shamir.split(s_sk[u].private_bytes_raw(), n, t), shamir.split(b_seed[u], n, t)
         cu.ops["shamir_split_32B"] += 2
         for v in ids:
             if v == u:
                 continue
-            k = _kdf(c_sk[u].exchange(c_pk[v]), b"enc")
+            k = kdf(c_sk[u].exchange(c_pk[v]), b"enc")
             cu.ops["x25519_dh"] += 1
+            cu.ops["kdf"] += 1
             nonce = os.urandom(NONCE)
             pt = u.to_bytes(ID, "big") + v.to_bytes(ID, "big") + sh_s[v] + sh_b[v]
-            inbox[v][u] = (nonce, AESGCM(k).encrypt(nonce, pt, None))
-            cu.ops["aes_gcm_enc"] += 1
-            cu.bytes_up += ID + NONCE + len(pt) + TAG
-        # keep own shares locally (no transmission)
-        inbox[u][u] = (None, (sh_s[u], sh_b[u]))
+            inbox[v][u] = (nonce, ChaCha20Poly1305(k).encrypt(nonce, pt, None))
+            cu.ops["aead_enc"] += 1
+            cu.bytes_up += ID + NONCE + SHARE_PT + TAG
+        inbox[u][u] = (None, (sh_s[u], sh_b[u]))  # own shares stay local
         cu.seconds += time.perf_counter() - t0
     for v in ids:
-        costs[v - 1].bytes_down += (n - 1) * (ID + NONCE + 2 * ID + 2 * SEED + TAG)
+        costs[v - 1].bytes_down += (n - 1) * (ID + NONCE + SHARE_PT + TAG)
 
     # ---- Round 2: MaskedInputCollection (dropped clients never send)
     masked = {}
     for u in survivors:
         cu = costs[u - 1]
         t0 = time.perf_counter()
-        y = (inputs[u - 1].astype(np.uint64) + _prg(b_seed[u], m, bits, cu)) % mod
+        y = (inputs[u - 1].astype(np.uint64) + prg(b_seed[u], m, bits, cu)) % mod
         for v in ids:
             if v == u:
                 continue
-            seed = _kdf(s_sk[u].exchange(s_pk[v]), b"mask")
+            seed = kdf(s_sk[u].exchange(s_pk[v]), b"mask")
             cu.ops["x25519_dh"] += 1
-            p = _prg(seed, m, bits, cu)
+            cu.ops["kdf"] += 1
+            p = prg(seed, m, bits, cu)
             y = (y + p) % mod if v > u else (y + mod - p) % mod
+        cu.ops["mask_add_elems"] += m * n  # one add/sub per element per mask (self + n-1 peers)
         masked[u] = y
         cu.seconds += time.perf_counter() - t0
         cu.bytes_up += m * bits // 8
@@ -144,10 +147,11 @@ def run(inputs: list[np.ndarray], bits: int, threshold: int | None = None,
                 sh_s, sh_b = inbox[u][u][1]
             else:
                 nonce, ct = inbox[u][v]
-                k = _kdf(c_sk[u].exchange(c_pk[v]), b"enc")
+                k = kdf(c_sk[u].exchange(c_pk[v]), b"enc")
                 cu.ops["x25519_dh"] += 1
-                pt = AESGCM(k).decrypt(nonce, ct, None)
-                cu.ops["aes_gcm_dec"] += 1
+                cu.ops["kdf"] += 1
+                pt = ChaCha20Poly1305(k).decrypt(nonce, ct, None)
+                cu.ops["aead_dec"] += 1
                 sh_s, sh_b = pt[2 * ID:2 * ID + SEED], pt[2 * ID + SEED:]
             if v in survivors:
                 b_shares[v][u] = sh_b
@@ -163,11 +167,11 @@ def run(inputs: list[np.ndarray], bits: int, threshold: int | None = None,
         total = (total + masked[u]) % mod
     for u in survivors:
         b = shamir.combine(dict(list(b_shares[u].items())[:t]))
-        total = (total + mod - _prg(b, m, bits, None)) % mod
+        total = (total + mod - prg(b, m, bits)) % mod
     for v in dropped:
         sk_v = X25519PrivateKey.from_private_bytes(shamir.combine(dict(list(s_shares[v].items())[:t])))
         for u in survivors:
-            p = _prg(_kdf(sk_v.exchange(s_pk[u]), b"mask"), m, bits, None)
+            p = prg(kdf(sk_v.exchange(s_pk[u]), b"mask"), m, bits)
             # survivor u added +p if v>u, -p if v<u; undo it
             total = (total + mod - p) % mod if v > u else (total + p) % mod
     info = {"server_seconds": time.perf_counter() - t0, "threshold": t,

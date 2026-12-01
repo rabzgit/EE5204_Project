@@ -33,7 +33,7 @@ def test_secagg_sum(bits, drop):
 
 
 def test_prg_output_roughly_uniform():
-    out = secagg._prg(os.urandom(32), 4096, 16, None)
+    out = secagg.prg(os.urandom(32), 4096, 16, None)
     assert abs(out.mean() / 65535 - 0.5) < 0.05
 
 
@@ -97,4 +97,70 @@ def test_fl_end_to_end_smoke():
     r = run(Config(rounds=5, clients_per_round=5, group=5, quant="int8", dp_sigma=0.1, hidden=16), d)
     assert r["diverged_at_round"] == 0
     assert r["bytes_up_per_client_round"] > 0
-    assert 0 <= r["attack_reid"] <= 1
+    assert 0 <= r["best_reid_frac"] <= 1
+
+
+# ---------------------------------------------------------------- new attacks / costs
+def _sum_updates(p, X, y, keys, lr=0.05):
+    u = {k: np.zeros_like(p[k]) for k in keys}
+    for i in range(len(y)):
+        _, g = grads(p, X[i:i + 1], y[i:i + 1], keys)
+        for k in keys:
+            u[k] -= lr * g[k]
+    return u
+
+
+def test_label_counts_exact_with_true_pbar():
+    rng = np.random.default_rng(1)
+    p = init_params(561, 32, 6, rng)
+    X = rng.uniform(-1, 1, (8, 561)).astype(np.float32)
+    y = rng.integers(0, 6, 8)
+    u = _sum_updates(p, X, y, ("W2", "b2"))
+    from fedpriv.model import forward
+    pbar = forward(p, X)[2].mean(axis=0)  # oracle pbar -> estimator must be exact
+    c = attacks.estimate_label_counts(u, 8, pbar, 0.05, 1)
+    assert attacks.label_hist_acc(c, y) == 1.0
+
+
+def test_score_reid_fraction():
+    rng = np.random.default_rng(0)
+    pool = rng.normal(size=(50, 20))
+    s = attacks.score(pool[[3, 7]], pool[[3, 7, 9]], pool)
+    assert s["reid_any"] == 1.0 and abs(s["reid_frac"] - 2 / 3) < 1e-9
+
+
+def test_ig_inverts_single_update():
+    pytest.importorskip("jax")
+    from fedpriv import attack_ig
+    rng = np.random.default_rng(2)
+    p = init_params(561, 16, 6, rng)
+    X = rng.uniform(-0.9, 0.9, (1, 561)).astype(np.float32)
+    u = _sum_updates(p, X, np.array([2]), ("W1", "b1", "W2", "b2"))
+    Xh = attack_ig.invert(u, p, np.array([2]), np.zeros(561, np.float32), steps=400)
+    assert attacks.cosine(Xh[0], X[0]) > 0.95
+
+
+def test_radio_energy_formula():
+    from fedpriv import energy
+    # 116 B = exactly one 802.15.4 frame: (116 + 17) B * 8 / 250 kbps * 5 mA * 3 V
+    want = (116 + 17) * 8 / 250e3 * 5e-3 * 3.0 * 1e3
+    assert abs(energy.radio_mJ(116, "ieee802154", True, 0) - want) < 1e-12
+    assert energy.radio_mJ(117, "ieee802154", True, 0) > energy.radio_mJ(116, "ieee802154", True, 0)
+
+
+def test_energy_uses_measured_table():
+    from fedpriv import energy
+    if energy.load_costs() is None:
+        pytest.skip("mcu/costs.json not generated")
+    c = Config(hidden=32, mode="last_layer", quant="int8", group=5)
+    e = energy.client_round(c, {"x25519_dh": 12, "x25519_keygen": 2}, 1000, 1000)
+    assert e["fits_256KB"] is True and e["ram_bytes"] < 64 * 1024
+    assert e["cyc_secagg"] > 14 * 1e6  # 14 X25519 ops at >1M cycles each (software)
+
+
+def test_distributed_dp_noise_scaled():
+    d = make_synthetic(n_subjects=8, per_subject=60, n_test=200)
+    r = run(Config(rounds=2, clients_per_round=4, group=4, dp_sigma=0.2, dp_mode="distributed",
+                   hidden=16, attack="analytic"), d)
+    assert abs(r["dp_noise_sigma_per_client"] - 0.1) < 1e-9
+    assert r["dp_epsilon_if_secagg_broken"] > r["dp_epsilon"]
