@@ -1,19 +1,21 @@
-"""One federated-learning run with the chosen knobs, plus the curious-server attack.
+"""One federated-learning run with the chosen knobs, plus the curious-server attacks.
 
 Pipeline per client per round:
   local SGD on `local_steps` batches of size `batch`  ->  update (delta)
   -> [DP: clip + Gaussian noise]  -> [int8 quantization]  -> [SecAgg in groups]
-The server attacks whatever it actually sees: each update (group=1) or each
-group sum (group>1). Then FedAvg.
+The server attacks exactly what it sees: each update (group = 1) or each group sum
+(group > 1). Then FedAvg. Costs are counted per client per round and turned into
+EFR32xG24 energy/RAM by energy.py.
 """
 from __future__ import annotations
 
 import time
+from collections import Counter
 from dataclasses import asdict, dataclass
 
 import numpy as np
 
-from . import attacks, costs, dp, quant, secagg
+from . import attacks, costs, dp, energy, quant, secagg
 from .data import N_CLASSES, N_FEATURES, FedData
 from .model import accuracy, grads, init_params, n_params, train_central
 
@@ -23,20 +25,33 @@ class Config:
     dataset: str = "synthetic"   # synthetic | uci_har
     data_dir: str = "data"
     seed: int = 0
-    hidden: int = 64             # KNOB: model size
-    mode: str = "full"           # full | last_layer   (MCU-style: last_layer)
-    quant: str = "fp32"          # fp32 | int8         (MCU-style: int8)
-    dp_sigma: float = 0.0        # KNOB: DP noise multiplier (0 = off)
-    dp_clip: float = 0.0         # L2 clip on the whole update; 0 = auto (median norm of server's dry-run updates on public data, per round)
-    group: int = 1               # KNOB: SecAgg group size (1 = off)
-    dropout: float = 0.0         # per-client SecAgg dropout probability
+    # ---- knobs
+    hidden: int = 64             # model size
+    dp_sigma: float = 0.0        # DP noise multiplier (0 = off)
+    group: int = 1               # SecAgg group size (1 = off)
+    # ---- MCU-style update
+    mode: str = "full"           # full | last_layer
+    quant: str = "fp32"          # fp32 | int8
+    batch: int = 1
+    local_steps: int = 1
+    # ---- DP details
+    dp_mode: str = "local"       # local: each client adds sigma*C | distributed: sigma*C/sqrt(group) inside SecAgg
+    dp_clip: float = 0.0         # L2 clip; 0 = auto (median norm of server dry-run updates on held-out public data, round 0)
+    # ---- SecAgg details
+    dropout: float = 0.0         # per-client dropout probability after ShareKeys
+    # ---- training
     rounds: int = 100
     clients_per_round: int = 10
-    local_steps: int = 1
-    batch: int = 1               # MCU-style: 1
     lr: float = 0.05
-    pretrain_epochs: int = 30    # server pretraining on public data (layer 1 frozen in last_layer mode)
+    pretrain_epochs: int = 30
+    # ---- attacks
     attack_rounds: int = 20      # attack the first N rounds' observations (0 = all)
+    attack: str = "both"         # analytic | ig | both
+    ig_steps: int = 300
+    ig_max_obs: int = 20         # IG is slower: run it on at most this many observations per run
+    # ---- radio model
+    phy: str = "ieee802154"      # ieee802154 | ble_1m
+    tx_dbm: int = 0
 
 
 def _local_update(p, X, y, cfg: Config, rng, keys):
@@ -65,13 +80,16 @@ def _unflat(v, ref, keys):
     return out
 
 
+def _nanmean(x):
+    return float(np.mean(x)) if len(x) else float("nan")
+
+
 def run(cfg: Config, data: FedData, verbose: bool = False) -> dict:
     rng = np.random.default_rng(cfg.seed)
     keys = ("W2", "b2") if cfg.mode == "last_layer" else ("W1", "b1", "W2", "b2")
 
-    # Server pretrains on its public data. In last_layer mode layer 1 is then frozen.
-    # Public data is split: 70% for pretraining, 30% held out for calibrating the
-    # DP clip and int8 range (calibrating on pretraining data underestimates norms).
+    # Public data: 70% pretraining, 30% held out for calibrating the DP clip / int8 range
+    # and the label-count prior (calibrating on pretraining data underestimates norms).
     perm = rng.permutation(len(data.y_aux))
     n_pre = int(0.7 * len(perm))
     X_pre, y_pre = data.X_aux[perm[:n_pre]], data.y_aux[perm[:n_pre]]
@@ -83,41 +101,37 @@ def run(cfg: Config, data: FedData, verbose: bool = False) -> dict:
     x_prior = data.X_aux.mean(axis=0)
     pool = data.X_pool
     pool_norm = np.linalg.norm(pool, axis=1)
+    pool_ids = {pool[i].tobytes(): i for i in range(len(pool))}
     client_ids = list(data.clients)
     p_train = n_params(p, keys)
 
     k = cfg.clients_per_round
     if cfg.group > 1:
         k = max(cfg.group, k - k % cfg.group)
+    noise_sigma = cfg.dp_sigma / np.sqrt(cfg.group) if (cfg.dp_mode == "distributed" and cfg.group > 1) else cfg.dp_sigma
 
-    att = {"cos": [], "reid": [], "mse": []}
-    label_hits = []
     up, down, crypto_s, train_s, clip_frac, upd_norms = [], [], [], [], [], []
-    ops_total, n_client_rounds, clips_used = {}, 0, []
-    diverged_at = 0
-    clip = cfg.dp_clip
+    ops_sum, n_client_rounds = Counter(), 0
     participation = {c: 0 for c in client_ids}
+    diverged_at, clip = 0, cfg.dp_clip
+    observations = []  # (round, update-like dict, X_true, y_true, model snapshot, pbar)
 
     for rnd in range(cfg.rounds):
         chosen = rng.choice(client_ids, k, replace=False)
         ranges = None
-        if cfg.quant == "int8":  # server calibrates the common int8 range on its own data
+        if cfg.quant == "int8":  # server sets the common int8 range from its own held-out data
             cal = [_local_update(p, X_cal, y_cal, cfg, rng, keys)[0] for _ in range(20)]
             ranges = quant.calibrate_ranges({kk: np.max([np.abs(c[kk]).max() for c in cal]) * np.ones(1)
                                              for kk in keys})
         if cfg.dp_sigma > 0 and clip <= 0:
-            # Server calibrates the clip ONCE (round 0) on held-out public data, then keeps it
-            # fixed. Re-calibrating every round creates a loop: noise grows the weights,
-            # which grows update norms, which grows the clip and the noise.
+            # Calibrated ONCE (round 0) then fixed. Re-calibrating every round creates a loop:
+            # noise grows the weights -> larger update norms -> larger clip -> more noise.
             norms = [np.sqrt(sum((v.astype(np.float64) ** 2).sum() for v in
                                  _local_update(p, X_cal, y_cal, cfg, rng, keys)[0].values()))
                      for _ in range(20)]
             clip = float(np.median(norms))
-        if cfg.dp_sigma > 0:
-            clips_used.append(clip)
-        if cfg.quant == "int8" and cfg.dp_sigma > 0:
-            # noise dominates the update; widen the int8 range to cover it (3 sigma)
-            ranges = {kk: max(r, 3 * cfg.dp_sigma * clip) for kk, r in ranges.items()}
+        if cfg.quant == "int8" and cfg.dp_sigma > 0:  # cover the noise (3 sd) in the int8 range
+            ranges = {kk: max(r, 3 * noise_sigma * clip) for kk, r in ranges.items()}
 
         sent, truth = [], []
         for c in chosen:
@@ -126,10 +140,10 @@ def run(cfg: Config, data: FedData, verbose: bool = False) -> dict:
             t0 = time.perf_counter()
             u, xs, ys = _local_update(p, X, y, cfg, rng, keys)
             if cfg.dp_sigma > 0:
-                u, nrm = dp.clip_and_noise(u, clip, cfg.dp_sigma, rng)
-                upd_norms.append(nrm)
+                u, nrm = dp.clip_and_noise(u, clip, noise_sigma, rng)
             else:
-                upd_norms.append(float(np.sqrt(sum((v ** 2).sum() for v in u.values()))))
+                nrm = float(np.sqrt(sum((v.astype(np.float64) ** 2).sum() for v in u.values())))
+            upd_norms.append(nrm)
             if cfg.quant == "int8":
                 q, cf = quant.quantize(u, ranges)
                 clip_frac.append(cf)
@@ -141,7 +155,7 @@ def run(cfg: Config, data: FedData, verbose: bool = False) -> dict:
             truth.append((u, xs, ys))
 
         # ---- what the server sees
-        observed = []  # (update-like dict, true samples, true labels or None)
+        observed = []
         agg = {kk: np.zeros_like(p[kk]) for kk in keys}
         n_agg = 0
         if cfg.group <= 1:
@@ -150,9 +164,8 @@ def run(cfg: Config, data: FedData, verbose: bool = False) -> dict:
                 for kk in keys:
                     agg[kk] += u[kk]
                 n_agg += 1
-                b = costs.upload_bytes_plain(p_train, cfg.quant) + (4 * len(keys) if cfg.quant == "int8" else 0)
-                up.append(b)
-                down.append(p_train * 4)  # receives the model update
+                up.append(costs.upload_bytes_plain(p_train, cfg.quant))
+                down.append(p_train * 4)  # new global (trainable) params
                 n_client_rounds += 1
         else:
             bits = 16 if cfg.quant == "int8" else 32
@@ -173,8 +186,8 @@ def run(cfg: Config, data: FedData, verbose: bool = False) -> dict:
                 else:
                     s = _unflat(secagg.decode_fixed(tot), p, keys)
                 surv = [i for j, i in enumerate(members) if j not in drop]
-                xs = np.concatenate([truth[i][1] for i in surv])
-                observed.append((s, xs, None))
+                observed.append((s, np.concatenate([truth[i][1] for i in surv]),
+                                 np.concatenate([truth[i][2] for i in surv])))
                 for kk in keys:
                     agg[kk] += s[kk]
                 n_agg += len(surv)
@@ -182,18 +195,14 @@ def run(cfg: Config, data: FedData, verbose: bool = False) -> dict:
                     up.append(c.bytes_up)
                     down.append(c.bytes_down + p_train * 4)
                     crypto_s.append(c.seconds)
-                    for op, v in c.ops.items():
-                        ops_total[op] = ops_total.get(op, 0) + v
+                    ops_sum.update(c.ops)
                     n_client_rounds += 1
 
         if cfg.attack_rounds == 0 or rnd < cfg.attack_rounds:
+            snap = {kk: v.copy() for kk, v in p.items()}
+            pbar = attacks.mean_softmax(p, X_cal)
             for (u, xs, ys) in observed:
-                x_hat = attacks.reconstruct(u, p, x_prior)
-                sc = attacks.score(x_hat, xs, pool, pool_norm)
-                for kk in att:
-                    att[kk].append(sc[kk])
-                if ys is not None and len(ys) == 1:
-                    label_hits.append(float(attacks.leak_label(u) == ys[0]))
+                observations.append((rnd, u, xs, ys, snap, pbar))
 
         for kk in keys:  # FedAvg
             p[kk] += agg[kk] / max(n_agg, 1)
@@ -205,31 +214,69 @@ def run(cfg: Config, data: FedData, verbose: bool = False) -> dict:
         if verbose and (rnd + 1) % max(1, cfg.rounds // 10) == 0:
             print(f"  round {rnd + 1}/{cfg.rounds}  test acc {accuracy(p, data.X_test, data.y_test):.3f}")
 
-    ram = costs.ram_estimate(N_FEATURES, cfg.hidden, N_CLASSES, cfg.mode, cfg.quant, cfg.batch,
-                             cfg.group, 16 if cfg.quant == "int8" else 32)
+    # ---- attacks on everything observed in the attacked rounds
+    A = {m: [] for m in ("cos", "mse", "reid_any", "reid_frac")}
+    IG = {m: [] for m in ("cos", "mse", "reid_any", "reid_frac")}
+    label_acc, best_frac = [], []
+    ig_idx = set()
+    if cfg.attack in ("ig", "both") and observations:
+        ig_idx = set(np.random.default_rng(cfg.seed + 1).choice(
+            len(observations), min(cfg.ig_max_obs, len(observations)), replace=False).tolist())
+    for i, (rnd, u, xs, ys, snap, pbar) in enumerate(observations):
+        kk_ = len(ys)
+        counts = attacks.estimate_label_counts(u, kk_, pbar, cfg.lr, cfg.batch)
+        label_acc.append(attacks.label_hist_acc(counts, ys))
+        a = None
+        if cfg.attack in ("analytic", "both"):
+            a = attacks.score(attacks.reconstruct(u, snap, x_prior), xs, pool, pool_norm, pool_ids)
+            for m in A:
+                A[m].append(a[m])
+        if i in ig_idx:
+            from . import attack_ig  # optional dependency (jax)
+            labels = np.repeat(np.arange(N_CLASSES), counts)
+            Xh = attack_ig.invert(u, snap, labels, x_prior, steps=cfg.ig_steps, seed=cfg.seed + i)
+            s = attacks.score(Xh, xs, pool, pool_norm, pool_ids)
+            for m in IG:
+                IG[m].append(s[m])
+            best_frac.append(max(s["reid_frac"], a["reid_frac"] if a else 0.0))
+
+    # ---- costs
+    ops_avg = {op: v / max(n_client_rounds, 1) for op, v in ops_sum.items()}
+    e = energy.client_round(cfg, ops_avg, float(np.mean(up)), float(np.mean(down)), cfg.phy, cfg.tx_dbm)
     eps = dp.epsilon(cfg.dp_sigma, max(participation.values())) if cfg.dp_sigma > 0 else float("inf")
+    eps_client = dp.epsilon(noise_sigma, max(participation.values())) if cfg.dp_sigma > 0 else float("inf")
     res = asdict(cfg) | {
         "data_source": data.source,
         "acc_initial": acc0,
         "acc_final": float("nan") if diverged_at else accuracy(p, data.X_test, data.y_test),
         "diverged_at_round": diverged_at,
-        "attack_cos": float(np.mean(att["cos"])) if att["cos"] else float("nan"),
-        "attack_reid": float(np.mean(att["reid"])) if att["reid"] else float("nan"),
-        "attack_mse": float(np.mean(att["mse"])) if att["mse"] else float("nan"),
-        "label_leak_acc": float(np.mean(label_hits)) if label_hits else float("nan"),
-        "dp_epsilon": eps,
+        "n_observations_attacked": len(observations),
+        # analytic attack
+        "attack_cos": _nanmean(A["cos"]), "attack_mse": _nanmean(A["mse"]),
+        "attack_reid": _nanmean(A["reid_any"]), "attack_reid_frac": _nanmean(A["reid_frac"]),
+        # optimization attack (Inverting Gradients)
+        "ig_cos": _nanmean(IG["cos"]), "ig_mse": _nanmean(IG["mse"]),
+        "ig_reid": _nanmean(IG["reid_any"]), "ig_reid_frac": _nanmean(IG["reid_frac"]),
+        "best_reid_frac": _nanmean(best_frac),
+        "label_acc": _nanmean(label_acc),
+        # DP
+        "dp_epsilon": eps,                    # vs. a server that only sees sums (distributed) / each update (local)
+        "dp_epsilon_if_secagg_broken": eps_client,
+        "dp_clip_used": clip if cfg.dp_sigma > 0 else 0.0,
+        "dp_noise_sigma_per_client": noise_sigma,
+        # costs
         "params_trainable": p_train,
         "bytes_up_per_client_round": float(np.mean(up)),
         "bytes_down_per_client_round": float(np.mean(down)),
-        "ram_est_bytes": ram["total"],
+        "ram_est_bytes": costs.ram_estimate(N_FEATURES, cfg.hidden, N_CLASSES, cfg.mode, cfg.quant, cfg.batch,
+                                            cfg.group, 16 if cfg.quant == "int8" else 32)["total"],
         "train_macs_per_step": costs.train_macs_per_sample(N_FEATURES, cfg.hidden, N_CLASSES, cfg.mode) * cfg.batch,
         "pc_train_ms": 1e3 * float(np.mean(train_s)),
         "pc_crypto_ms": 1e3 * float(np.mean(crypto_s)) if crypto_s else 0.0,
         "int8_clip_frac": float(np.mean(clip_frac)) if clip_frac else 0.0,
         "median_update_norm": float(np.median(upd_norms)),
-        "dp_clip_used": float(np.mean(clips_used)) if clips_used else cfg.dp_clip,
-        "energy_mJ": float("nan"),  # only measurable on the board
     }
-    for op, v in ops_total.items():
-        res[f"ops_{op}_per_client_round"] = v / max(n_client_rounds, 1)
+    res |= {f"mcu_{kk}": v for kk, v in e.items()}
+    for op, v in ops_avg.items():
+        res[f"ops_{op}_per_client_round"] = v
     return res
