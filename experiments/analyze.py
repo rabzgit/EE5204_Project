@@ -67,7 +67,7 @@ def main(paths, baseline_paths=()):
     summ.to_csv(base + "_summary.csv", index=False)
     fit = summ[summ["mcu_fits_256KB"] > 0.5]
     front = pareto(fit, "mcu_energy_mJ", "best_reid_frac")
-    cols = KEYS[:6] + ["acc_final", "acc_drop", "best_reid_frac", "dp_epsilon", "mcu_energy_mJ", "mcu_ram_bytes"]
+    cols = KEYS[:6] + ["dp_clip_mult", "acc_final", "acc_drop", "best_reid_frac", "dp_epsilon", "mcu_energy_mJ", "mcu_ram_bytes"]
     with open(base + "_report.md", "w") as f:
         f.write(f"# Sweep report ({src})\n\n")
         if "synthetic" in src:
@@ -83,7 +83,7 @@ def main(paths, baseline_paths=()):
             else:
                 best = ok.sort_values("mcu_energy_mJ").iloc[0]
                 f.write(f"Cheapest config with re-identification <= {q}: "
-                        + ", ".join(f"{k}={best[k]}" for k in KEYS[:6])
+                        + ", ".join(f"{k}={best[k]}" for k in KEYS[:6] + ["dp_clip_mult"])
                         + f" -> {best['mcu_energy_mJ']:.2f} mJ/round, acc {best['acc_final']:.3f} "
                         f"(drop {best['acc_drop']:.3f} <= {ACC_TOL})\n\n")
         f.write("## No-defense baselines\n\n")
