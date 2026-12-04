@@ -1,6 +1,7 @@
 """Summarize one or more sweep CSVs: seed-averaged table, privacy-vs-cost Pareto front, plots.
 
   python experiments/analyze.py results/main_uci_har_*.csv
+  python experiments/analyze.py results/dpmode_X.csv --baseline results/main_X.csv
 Writes next to the first CSV:
   <name>_summary.csv   mean / std over seeds per config
   <name>_report.md     Pareto front (min energy for each privacy level) + headline tables
@@ -17,11 +18,11 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import pandas as pd  # noqa: E402
 
-KEYS = ["hidden", "mode", "quant", "dp_sigma", "dp_mode", "group", "dropout", "local_steps", "batch"]
+KEYS = ["hidden", "mode", "quant", "dp_sigma", "dp_mode", "group", "dropout", "local_steps", "batch", "dp_clip_mult"]
 ACC_TOL = 0.05  # max accuracy drop vs. no defense for a config to count as "usable"
 METRICS = ["acc_final", "best_reid_frac", "attack_reid_frac", "ig_reid_frac", "label_acc", "dp_epsilon",
            "bytes_up_per_client_round", "mcu_energy_mJ", "mcu_cpu_mJ", "mcu_tx_mJ", "mcu_rx_mJ",
-           "mcu_cpu_s_39MHz", "mcu_ram_bytes", "mcu_fits_256KB"]
+           "mcu_cpu_s_39MHz", "mcu_ram_bytes", "mcu_fits_256KB", "h_reid_frac"]
 
 
 def pareto(df, x, y):
@@ -35,8 +36,15 @@ def pareto(df, x, y):
     return d.loc[keep]
 
 
-def main(paths):
+def main(paths, baseline_paths=()):
     df = pd.concat([pd.read_csv(p) for p in paths], ignore_index=True)
+    base_df = pd.concat([df] + [pd.read_csv(p) for p in baseline_paths], ignore_index=True)
+    for d in (df, base_df):  # older CSVs lack the new columns
+        if "dp_clip_mult" not in d:
+            d["dp_clip_mult"] = 1.0
+        d["dp_clip_mult"] = d["dp_clip_mult"].fillna(1.0)
+    if "h_reid_frac" not in df:
+        df["h_reid_frac"] = float("nan")
     src = ",".join(sorted(df["data_source"].unique()))
     df["mcu_fits_256KB"] = df["mcu_fits_256KB"].astype(str).str.lower().eq("true")
     g = df.groupby(KEYS, dropna=False)
@@ -48,7 +56,13 @@ def main(paths):
     summ.to_csv(base + "_summary.csv", index=False)
 
     # accuracy drop vs. the same model/update style with no defense (sigma 0, no SecAgg)
-    bl = summ[(summ["dp_sigma"] == 0) & (summ["group"] == 1)].groupby(["hidden", "mode", "quant"])["acc_final"].mean()
+    # baselines may come from --baseline CSVs (dpmode and dropout have none of their own); same seeds only
+    nodef = base_df[(base_df["dp_sigma"] == 0) & (base_df["group"] == 1) & (base_df["local_steps"] == 1)
+                    & (base_df["dropout"] == 0) & base_df["seed"].isin(df["seed"])]
+    nodef = nodef.drop_duplicates(["hidden", "mode", "quant", "batch", "rounds", "seed"])
+    bl = nodef.groupby(["hidden", "mode", "quant"])["acc_final"].mean()
+    if summ.apply(lambda r: (r["hidden"], r["mode"], r["quant"]) not in bl.index, axis=1).any():
+        print("WARNING: some configs have no no-defense baseline; pass --baseline <main csv>")
     summ["acc_drop"] = [bl.get((r.hidden, r.mode, r.quant), float("nan")) - r.acc_final for r in summ.itertuples()]
     summ.to_csv(base + "_summary.csv", index=False)
     fit = summ[summ["mcu_fits_256KB"] > 0.5]
@@ -104,4 +118,6 @@ def main(paths):
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit(__doc__)
-    main(sys.argv[1:])
+    args = sys.argv[1:]
+    cut = args.index("--baseline") if "--baseline" in args else len(args)
+    main(args[:cut], args[cut + 1:])

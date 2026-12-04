@@ -83,6 +83,25 @@ def reconstruct(update: Params, model: Params, x_prior: np.ndarray, act_tol: flo
     return (x_prior + dx).astype(np.float32)
 
 
+# ---------------------------------------------------------------- hidden-space matching (last layer only)
+def hidden_features(model: Params, X: np.ndarray) -> np.ndarray:
+    """Unit-norm outputs of the frozen layer 1, which the server knows."""
+    h = np.maximum(X @ model["W1"].T + model["b1"], 0.0).astype(np.float64)
+    return h / (np.linalg.norm(h, axis=1, keepdims=True) + 1e-12)
+
+
+def match_hidden(update: Params, pool_h: np.ndarray, x_true: np.ndarray, pool: np.ndarray, pool_ids: dict) -> float:
+    """Recover h from the last-layer update and pick the nearest candidate in h space.
+    One guess per observation, so for a group sum of k records this is at most 1/k.
+    Returns the fraction of the true records identified."""
+    h = _ls_rows(-update["W2"], -update["b2"]).astype(np.float64)
+    if not np.any(h):
+        return 0.0
+    guess = int(np.argmax(pool_h @ h))
+    true_idx = {pool_ids.get(x.astype(pool.dtype).tobytes(), -1) for x in x_true}
+    return float(guess in true_idx) / len(x_true)
+
+
 # ---------------------------------------------------------------- scoring
 def cosine(a: np.ndarray, b: np.ndarray) -> float:
     return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))

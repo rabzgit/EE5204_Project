@@ -37,6 +37,7 @@ class Config:
     # ---- DP details
     dp_mode: str = "local"       # local: each client adds sigma*C | distributed: sigma*C/sqrt(group) inside SecAgg
     dp_clip: float = 0.0         # L2 clip; 0 = auto (median norm of server dry-run updates on held-out public data, round 0)
+    dp_clip_mult: float = 1.0    # multiplies the auto clip (ignored if dp_clip is set)
     # ---- SecAgg details
     dropout: float = 0.0         # per-client dropout probability after ShareKeys
     # ---- training
@@ -129,7 +130,7 @@ def run(cfg: Config, data: FedData, verbose: bool = False) -> dict:
             norms = [np.sqrt(sum((v.astype(np.float64) ** 2).sum() for v in
                                  _local_update(p, X_cal, y_cal, cfg, rng, keys)[0].values()))
                      for _ in range(20)]
-            clip = float(np.median(norms))
+            clip = float(np.median(norms)) * cfg.dp_clip_mult
         if cfg.quant == "int8" and cfg.dp_sigma > 0:  # cover the noise (3 sd) in the int8 range
             ranges = {kk: max(r, 3 * noise_sigma * clip) for kk, r in ranges.items()}
 
@@ -217,7 +218,9 @@ def run(cfg: Config, data: FedData, verbose: bool = False) -> dict:
     # ---- attacks on everything observed in the attacked rounds
     A = {m: [] for m in ("cos", "mse", "reid_any", "reid_frac")}
     IG = {m: [] for m in ("cos", "mse", "reid_any", "reid_frac")}
-    label_acc, best_frac = [], []
+    label_acc, best_frac, h_frac = [], [], []
+    # layer 1 is frozen in last-layer mode, so candidate features are computed once
+    pool_h = attacks.hidden_features(p, pool) if cfg.mode == "last_layer" else None
     ig_idx = set()
     if cfg.attack in ("ig", "both") and observations:
         ig_idx = set(np.random.default_rng(cfg.seed + 1).choice(
@@ -226,6 +229,10 @@ def run(cfg: Config, data: FedData, verbose: bool = False) -> dict:
         kk_ = len(ys)
         counts = attacks.estimate_label_counts(u, kk_, pbar, cfg.lr, cfg.batch)
         label_acc.append(attacks.label_hist_acc(counts, ys))
+        hm = 0.0
+        if pool_h is not None:
+            hm = attacks.match_hidden(u, pool_h, xs, pool, pool_ids)
+            h_frac.append(hm)
         a = None
         if cfg.attack in ("analytic", "both"):
             a = attacks.score(attacks.reconstruct(u, snap, x_prior), xs, pool, pool_norm, pool_ids)
@@ -238,7 +245,7 @@ def run(cfg: Config, data: FedData, verbose: bool = False) -> dict:
             s = attacks.score(Xh, xs, pool, pool_norm, pool_ids)
             for m in IG:
                 IG[m].append(s[m])
-            best_frac.append(max(s["reid_frac"], a["reid_frac"] if a else 0.0))
+            best_frac.append(max(s["reid_frac"], a["reid_frac"] if a else 0.0, hm))
 
     # ---- costs
     ops_avg = {op: v / max(n_client_rounds, 1) for op, v in ops_sum.items()}
@@ -259,6 +266,7 @@ def run(cfg: Config, data: FedData, verbose: bool = False) -> dict:
         "ig_reid": _nanmean(IG["reid_any"]), "ig_reid_frac": _nanmean(IG["reid_frac"]),
         "best_reid_frac": _nanmean(best_frac),
         "label_acc": _nanmean(label_acc),
+        "h_reid_frac": _nanmean(h_frac),
         # DP
         "dp_epsilon": eps,                    # vs. a server that only sees sums (distributed) / each update (local)
         "dp_epsilon_if_secagg_broken": eps_client,

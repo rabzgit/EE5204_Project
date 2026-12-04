@@ -164,3 +164,10 @@ def test_distributed_dp_noise_scaled():
                    hidden=16, attack="analytic"), d)
     assert abs(r["dp_noise_sigma_per_client"] - 0.1) < 1e-9
     assert r["dp_epsilon_if_secagg_broken"] > r["dp_epsilon"]
+
+
+def test_hidden_matching_identifies_last_layer_record():
+    p, x, _, u = _batch1_update("last_layer")
+    pool = np.concatenate([np.random.default_rng(5).uniform(-1, 1, (200, 561)).astype(np.float32), x])
+    ids = {pool[i].tobytes(): i for i in range(len(pool))}
+    assert attacks.match_hidden(u, attacks.hidden_features(p, pool), x, pool, ids) == 1.0
